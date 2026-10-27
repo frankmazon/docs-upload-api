@@ -1,0 +1,10 @@
+.git/
+.vscode/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.python_packages/
+local.settings.json
+tests/
+docs/
