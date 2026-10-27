@@ -12,12 +12,12 @@ import requests
 TEMPLATES = {
     'referral': "Hi {name}, thanks for your referral. We've received the client submission and our team will review it.",
     'submission': "Hi {name}, thanks for submitting your scenario to SBR Funding. We've emailed your next steps. Upload your documents here: https://dashboard.sbrfunding.com.au/clients",
-    'received': "Hi {name}, thanks for sending through your document(s). We've received them and will review them as part of your initial checks. We'll let you know if anything further is required.",
-    'reminder1': "Hi {name}, just a quick reminder that we're still waiting on some outstanding documents for your scenario. Please upload the remaining documents when you can so we can keep things moving. Thank you!",
-    'reminder2': "Hi {name}, we're following up regarding the outstanding documents for your scenario. Please upload the remaining documents when you have a moment so we can continue progressing your file. Thanks!",
-    'reminder3': "Hi {name}, we're still waiting on the outstanding documents needed to progress with our checks. Please upload the remaining documents at your earliest convenience. If you need any assistance, please let us know.",
-    'reminder4': "Hi {name}, just another reminder that we're still waiting on some documents. Please upload the outstanding documents as soon as possible to avoid any delays. If you need help, please contact our team.",
-    'reminder5': "Hi {name}, this is a final reminder regarding the outstanding documents for your scenario. Please upload the remaining documents as soon as possible to avoid any delays. If you need assistance, please contact our team. Otherwise, we're happy to place your file on hold until you're ready to proceed. We're ready when you are.",
+    'received': "Hi {name}, thanks for sending your document(s) through, we appreciate it. We've got them and will go over them as part of your initial checks.",
+    'reminder1': "Hi {name}, just a quick reminder that we're still waiting on a few documents for your scenario. When you get a chance, please upload the rest so we can keep things moving and get you heading in the right direction. Thanks!",
+    'reminder2': "Hi {name}, just checking in on the outstanding documents for your scenario. Whenever you have a moment, please upload what's left so we can keep progressing your file and get you on the right path. Thanks!",
+    'reminder3': "Hi {name}, we're still waiting on a few documents so we can finish our checks and get you heading in the right direction. Please upload them when you can. If you need a hand with anything, just let us know and we'll happily help.",
+    'reminder4': "Hi {name}, just another nudge, we're still waiting on a few documents. The sooner we have them, the sooner we can get things moving for you, so please upload them as soon as you can. If you're stuck, give our team a call and we'll help you through it.",
+    'reminder5': "Hi {name}, we still haven't received the remaining documents for your scenario, and we really need them to keep moving forward. Please upload them as soon as you can, because the longer they take, the longer it will be before we can get things heading in the right direction for you. We know this is a stressful time, and we don't want it to drag on. If you need any help, please give our team a call and we'll help you get through this stage. We're ready when you are.",
 }
 
 

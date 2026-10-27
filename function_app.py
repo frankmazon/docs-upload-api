@@ -5618,19 +5618,28 @@ def client_forgot_password(req: func.HttpRequest) -> func.HttpResponse:
             "If those details match an account, a temporary login code will be sent."
         )
 
-        if not unique_id.startswith("CL-") or not email:
+        if not email or (unique_id and not unique_id.startswith("CL-")):
             return add_cors(func.HttpResponse(json.dumps({
                 "success": True, "message": generic_message,
             }), status_code=200, mimetype="application/json"))
 
         conn = get_sql_connection()
         cursor = conn.cursor()
-        cursor.execute("""
-            SELECT TOP 1 Id, FirstName, LastName, Email, GHLContactId
-            FROM Clients
-            WHERE UPPER(UniqueId) = ? AND LOWER(Email) = ?
-        """, unique_id, email)
-        client = cursor.fetchone()
+        if unique_id:
+            cursor.execute("""
+                SELECT TOP 2 Id, FirstName, LastName, Email, GHLContactId
+                FROM Clients
+                WHERE UPPER(UniqueId) = ? AND LOWER(Email) = ?
+            """, unique_id, email)
+        else:
+            cursor.execute("""
+                SELECT TOP 2 Id, FirstName, LastName, Email, GHLContactId
+                FROM Clients
+                WHERE LOWER(Email) = ?
+                ORDER BY Id DESC
+            """, email)
+        matching_clients = cursor.fetchall()
+        client = matching_clients[0] if len(matching_clients) == 1 else None
 
         if not client:
             return add_cors(func.HttpResponse(json.dumps({
@@ -6177,32 +6186,46 @@ def referrer_login(req: func.HttpRequest) -> func.HttpResponse:
 
     try:
         data = req.get_json()
+        email = clean_value(data.get("email")).strip().lower()
         referrer_id = clean_value(data.get("referrerId") or data.get("uniqueId")).upper()
         password = data.get("password") or ""
-        if not referrer_id.startswith("RF-") or not password:
+        if (not email and not referrer_id.startswith("RF-")) or not password:
             return add_cors(func.HttpResponse(json.dumps({
                 "success": False,
-                "message": "A valid RF Referrer ID and password are required.",
+                "message": "A valid email address and password are required.",
             }), status_code=400, mimetype="application/json"))
 
         conn = get_sql_connection()
         cursor = conn.cursor()
-        cursor.execute("""
-            SELECT TOP 1 Id, ReferrerId, ReferralCode, FirstName, MiddleName,
-                LastName, Email, Phone, Profession, PasswordHash,
-                COALESCE(MustChangePassword, 1) AS MustChangePassword,
-                PasswordChangedDate
-            FROM dbo.Referrers
-            WHERE ReferrerId = ? AND IsActive = 1
-        """, referrer_id)
-        referrer = cursor.fetchone()
+        if email:
+            cursor.execute("""
+                SELECT TOP 2 Id, ReferrerId, ReferralCode, FirstName, MiddleName,
+                    LastName, Email, Phone, Profession, PasswordHash,
+                    COALESCE(MustChangePassword, 1) AS MustChangePassword,
+                    PasswordChangedDate
+                FROM dbo.Referrers
+                WHERE LOWER(Email) = ? AND IsActive = 1
+                ORDER BY Id DESC
+            """, email)
+            matches = cursor.fetchall()
+            referrer = matches[0] if len(matches) == 1 else None
+        else:
+            cursor.execute("""
+                SELECT TOP 1 Id, ReferrerId, ReferralCode, FirstName, MiddleName,
+                    LastName, Email, Phone, Profession, PasswordHash,
+                    COALESCE(MustChangePassword, 1) AS MustChangePassword,
+                    PasswordChangedDate
+                FROM dbo.Referrers
+                WHERE ReferrerId = ? AND IsActive = 1
+            """, referrer_id)
+            referrer = cursor.fetchone()
 
         if not referrer or not verify_client_password(password, clean_value(referrer.PasswordHash)):
             cursor.close()
             conn.close()
             return add_cors(func.HttpResponse(json.dumps({
                 "success": False,
-                "message": "Invalid Referrer ID or password.",
+                "message": "Invalid email or password.",
             }), status_code=401, mimetype="application/json"))
 
         cursor.execute("""
@@ -6371,21 +6394,22 @@ def client_login(req: func.HttpRequest) -> func.HttpResponse:
     try:
         data = req.get_json()
 
-        unique_id = clean_value(data.get("uniqueId"))
+        unique_id = clean_value(data.get("uniqueId")).upper()
+        email = clean_value(data.get("email")).strip().lower()
         password = data.get("password") or ""
 
-        if unique_id and not unique_id.upper().startswith("CL-"):
+        if not email and unique_id and not unique_id.startswith("CL-"):
             return add_cors(func.HttpResponse(
-                json.dumps({"success": False, "message": "Client login accepts CL Client IDs only."}),
+                json.dumps({"success": False, "message": "Enter a valid email address."}),
                 status_code=400,
                 mimetype="application/json",
             ))
 
-        if not unique_id or not password:
+        if (not email and not unique_id) or not password:
             return add_cors(func.HttpResponse(
                 json.dumps({
                     "success": False,
-                    "message": "Client ID and password are required.",
+                    "message": "Email address and password are required.",
                 }),
                 status_code=400,
                 mimetype="application/json",
@@ -6395,7 +6419,7 @@ def client_login(req: func.HttpRequest) -> func.HttpResponse:
         cursor = conn.cursor()
 
         cursor.execute("""
-            SELECT TOP 1
+            SELECT TOP 2
                 Id,
                 UniqueId,
                 FirstName,
@@ -6450,16 +6474,19 @@ def client_login(req: func.HttpRequest) -> func.HttpResponse:
                 COALESCE(MustChangePassword, 1) AS MustChangePassword,
                 PasswordChangedDate
             FROM Clients
-            WHERE UniqueId = ?
-        """, unique_id)
+            WHERE (? <> '' AND LOWER(Email) = ?)
+                OR (? = '' AND UniqueId = ?)
+            ORDER BY Id DESC
+        """, email, email, email, unique_id)
 
-        client = cursor.fetchone()
+        matching_clients = cursor.fetchall()
+        client = matching_clients[0] if len(matching_clients) == 1 else None
 
         if not client:
             return add_cors(func.HttpResponse(
                 json.dumps({
                     "success": False,
-                    "message": "Invalid Client ID or password.",
+                    "message": "Invalid email or password.",
                 }),
                 status_code=401,
                 mimetype="application/json",
@@ -6493,7 +6520,7 @@ def client_login(req: func.HttpRequest) -> func.HttpResponse:
             return add_cors(func.HttpResponse(
                 json.dumps({
                     "success": False,
-                    "message": "Invalid Client ID or password.",
+                    "message": "Invalid email or password.",
                 }),
                 status_code=401,
                 mimetype="application/json",
