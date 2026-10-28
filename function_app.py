@@ -5657,8 +5657,9 @@ def client_forgot_password(req: func.HttpRequest) -> func.HttpResponse:
         if recent_requests >= 3:
             conn.commit()
             return add_cors(func.HttpResponse(json.dumps({
-                "success": True, "message": generic_message,
-            }), status_code=200, mimetype="application/json"))
+                "success": False,
+                "message": "Too many login code requests. Please wait an hour before trying again.",
+            }), status_code=429, mimetype="application/json"))
 
         reset_code = secrets.token_hex(4).upper()
         token_hash = hashlib.sha256(reset_code.encode("utf-8")).hexdigest()
@@ -5683,8 +5684,6 @@ def client_forgot_password(req: func.HttpRequest) -> func.HttpResponse:
                 PasswordChangedDate = NULL
             WHERE Id = ?
         """, hash_client_password(reset_code), client.Id)
-        conn.commit()
-
         try:
             send_ghl_password_reset_email(
                 clean_value(client.GHLContactId),
@@ -5693,8 +5692,14 @@ def client_forgot_password(req: func.HttpRequest) -> func.HttpResponse:
                 reset_code,
             )
         except Exception:
+            conn.rollback()
             logging.exception("Failed to send password reset email through GHL.")
+            return add_cors(func.HttpResponse(json.dumps({
+                "success": False,
+                "message": "We could not send your login code. Your password has not changed. Please try again later or contact support.",
+            }), status_code=502, mimetype="application/json"))
 
+        conn.commit()
         return add_cors(func.HttpResponse(json.dumps({
             "success": True,
             "message": generic_message,
