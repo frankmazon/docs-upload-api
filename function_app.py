@@ -468,6 +468,18 @@ def reconcile_client_document_notifications(cursor, ensure_schema=True):
     """)
 
 
+def calculate_loan_lvr(loan_amount, security_value):
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+    try:
+        loan = Decimal(str(loan_amount).replace(",", "").replace("$", ""))
+        security = Decimal(str(security_value).replace(",", "").replace("$", ""))
+        if not loan.is_finite() or not security.is_finite() or loan < 0 or security <= 0:
+            return None
+        return float((loan / security * 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError, TypeError, ZeroDivisionError):
+        return None
+
+
 def clean_value(value):
     if not value:
         return ""
@@ -2792,7 +2804,7 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
         security = get_form_value(form, "security", "Security")
         loan_amount = get_optional_form_value(form, "loanAmount", "LoanAmount", "loan_amount")
         security_value = get_optional_form_value(form, "securityValue", "SecurityValue", "security_value")
-        lvr = get_optional_form_value(form, "lvr", "Lvr", "LVR")
+        lvr = calculate_loan_lvr(loan_amount, security_value)
         special_notes = get_form_value(form, "specialNotes", "SpecialNotes", "special_notes")
 
         referrer_profession = get_form_value(
@@ -3607,11 +3619,12 @@ def get_admin_notifications(req: func.HttpRequest) -> func.HttpResponse:
         refresh_notification_records(conn, cursor)
         cursor.execute("""
             SELECT TOP 100
-                Id, ClientId, UniqueId, ClientName, Title, Message,
-                NotificationType, DocumentType, Source, RedirectTo,
-                IsRead, CreatedAt
-            FROM AdminNotifications
-            ORDER BY CreatedAt DESC, Id DESC
+                n.Id, n.ClientId, n.UniqueId, n.ClientName, n.Title, n.Message,
+                n.NotificationType, n.DocumentType, n.Source, n.RedirectTo,
+                n.IsRead, n.CreatedAt, c.Email AS ClientEmail
+            FROM AdminNotifications n
+            LEFT JOIN Clients c ON c.Id = n.ClientId
+            ORDER BY n.CreatedAt DESC, n.Id DESC
         """)
         notifications = []
         for row in cursor.fetchall():
@@ -3620,6 +3633,7 @@ def get_admin_notifications(req: func.HttpRequest) -> func.HttpResponse:
                 "clientId": row.ClientId,
                 "uniqueId": row.UniqueId or "",
                 "clientName": row.ClientName or "",
+                "email": row.ClientEmail or "",
                 "title": row.Title,
                 "message": row.Message,
                 "type": row.NotificationType or "notice",
@@ -5479,6 +5493,16 @@ def update_client(req: func.HttpRequest) -> func.HttpResponse:
             f"UPDATE Clients SET {', '.join(assignments)} WHERE Id = ?",
             values,
         )
+        if any(field in data for field in ("loanAmount", "securityValue", "lvr")):
+            cursor.execute("""
+                UPDATE Clients
+                SET Lvr = CASE
+                    WHEN LoanAmount >= 0 AND SecurityValue > 0
+                    THEN ROUND(CAST(LoanAmount AS FLOAT) / NULLIF(SecurityValue, 0) * 100, 2)
+                    ELSE NULL
+                END
+                WHERE Id = ?
+            """, client_id)
         conn.commit()
 
         cursor.execute("""
