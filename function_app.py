@@ -1251,13 +1251,34 @@ def normalize_document_type(document_type: str) -> str:
     )
 
 
-def get_required_documents(transaction_type: str) -> list[str]:
-    return list(
-        TRANSACTION_DOCUMENTS.get(
-            normalize_transaction_type(transaction_type),
-            [],
-        )
-    )
+def get_required_documents(transaction_type: str, client=None) -> list[str]:
+    def field(name):
+        if isinstance(client, dict):
+            return clean_value(client.get(name) or client.get(name[0].lower() + name[1:])).lower()
+        return clean_value(getattr(client, name, "")).lower() if client else ""
+
+    transaction = normalize_transaction_type(transaction_type)
+    source = re.sub(r"[^a-z0-9]", "", field("Source") or field("LeadType"))
+    simplified = source in ("directclient", "referral", "referrer")
+    payslips = ["payslip"] if field("IsSelfEmployed") == "no" else []
+    if not simplified:
+        return list(dict.fromkeys([*TRANSACTION_DOCUMENTS.get(transaction, []), *payslips]))
+    documents = ["id", "passport", *payslips]
+    if field("HasProperty") == "yes":
+        documents.extend(["last-6-months-mortgage-statements", "council-rates-notice"])
+    if transaction == "full_doc":
+        documents.append("management-reports-financial-statements")
+        if field("IsSelfEmployed") != "yes":
+            documents.append("group-certificate-payment-summary")
+    elif field("IsSelfEmployed") == "yes":
+        documents.extend(["bas-from-ato-portal", "business-banking-statements"])
+    if field("HasTaxReturn") == "yes":
+        borrower = field("BorrowerType")
+        if borrower != "personal":
+            documents.append("company-tax-returns")
+        if borrower != "business":
+            documents.append("individual-tax-returns")
+    return list(dict.fromkeys(documents))
 
 
 def get_client_waived_documents(cursor, client_id: int) -> list[str]:
@@ -1330,7 +1351,8 @@ def format_lead_type(lead_type: str) -> str:
 
 def get_client_document_status(cursor, client_id: int):
     cursor.execute("""
-        SELECT TOP 1 TransactionType
+        SELECT TOP 1 TransactionType, Source, LeadType, BorrowerType,
+            IsSelfEmployed, HasProperty, HasTaxReturn
         FROM Clients
         WHERE Id = ?
     """, client_id)
@@ -1341,7 +1363,7 @@ def get_client_document_status(cursor, client_id: int):
         if client_row
         else ""
     )
-    required_documents = get_required_documents(transaction_type)
+    required_documents = get_required_documents(transaction_type, client_row)
     waived_documents = get_client_waived_documents(cursor, client_id)
 
     cursor.execute("""
@@ -1363,7 +1385,7 @@ def get_client_document_status(cursor, client_id: int):
     verified_raw = [
         normalize_document_type(row.DocumentType)
         for row in rows
-        if row.DocumentType and (row.Status or "").strip().lower() == "verified"
+        if row.DocumentType and (row.Status or "").strip().lower() in ("verified", "approved", "complete", "completed")
     ]
 
     uploaded_documents = sorted(set(uploaded_raw))
@@ -1374,6 +1396,11 @@ def get_client_document_status(cursor, client_id: int):
         for document_type in required_documents
         if document_type not in uploaded_documents
         and document_type not in waived_documents
+    ]
+
+    outstanding_documents = [
+        document_type for document_type in required_documents
+        if document_type not in verified_documents and document_type not in waived_documents
     ]
 
     unverified_documents = [
@@ -1412,6 +1439,7 @@ def get_client_document_status(cursor, client_id: int):
         "waivedDocuments": waived_documents,
         "satisfiedDocuments": satisfied_documents,
         "missingDocuments": missing_documents,
+        "outstandingDocuments": outstanding_documents,
         "unverifiedDocuments": unverified_documents,
         "isComplete": is_complete,
         "progress": progress,
@@ -2143,6 +2171,7 @@ def sync_client_to_ghl(
     referrer_email,
     uploaded_documents,
     missing_documents,
+    required_documents=None,
 ):
     try:
         ghl_api_base = os.getenv(
@@ -2187,10 +2216,11 @@ def sync_client_to_ghl(
             for document_type in missing_documents
         ]
 
-        required_labels = get_required_document_labels(transaction_type)
-        required_documents_text = format_required_documents_for_ghl(
-            transaction_type
+        required_labels = (
+            [format_document_type(document) for document in required_documents]
+            if required_documents is not None else get_required_document_labels(transaction_type)
         )
+        required_documents_text = "\n".join(f"• {label}" for label in required_labels)
 
         is_complete = len(missing_documents) == 0
         document_status = "Complete" if is_complete else "Incomplete"
@@ -2925,7 +2955,11 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
                 mimetype="application/json"
             ))
 
-        required_documents = get_required_documents(transaction_type)
+        required_documents = get_required_documents(transaction_type, {
+            "Source": source, "LeadType": lead_type, "BorrowerType": borrower_type,
+            "IsSelfEmployed": is_self_employed, "HasProperty": has_property,
+            "HasTaxReturn": has_tax_return,
+        })
 
         if not required_documents:
             return add_cors(func.HttpResponse(
@@ -3415,7 +3449,8 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
             referrer_phone=referrer_phone,
             referrer_email=referrer_email,
             uploaded_documents=document_status["uploadedDocuments"],
-            missing_documents=document_status["missingDocuments"],
+            missing_documents=document_status["outstandingDocuments"],
+            required_documents=document_status["requiredDocuments"],
         )
 
         referrer_notification = {
@@ -3946,7 +3981,8 @@ def update_document_review_status(document_id, new_status, req: func.HttpRequest
                 referrer_phone=row.ReferrerPhone,
                 referrer_email=row.ReferrerEmail,
                 uploaded_documents=document_status["uploadedDocuments"],
-                missing_documents=document_status["missingDocuments"],
+                missing_documents=document_status["outstandingDocuments"],
+                required_documents=document_status["requiredDocuments"],
             )
         except Exception:
             logging.exception("GHL sync after document review failed.")
@@ -4081,7 +4117,8 @@ def waive_client_document(req: func.HttpRequest) -> func.HttpResponse:
         cursor = conn.cursor()
 
         cursor.execute("""
-            SELECT TOP 1 Id, TransactionType
+            SELECT TOP 1 Id, TransactionType, Source, LeadType, BorrowerType,
+                IsSelfEmployed, HasProperty, HasTaxReturn
             FROM Clients
             WHERE Id = ?
         """, client_id)
@@ -4097,7 +4134,7 @@ def waive_client_document(req: func.HttpRequest) -> func.HttpResponse:
                 mimetype="application/json",
             ))
 
-        required_documents = get_required_documents(client.TransactionType)
+        required_documents = get_required_documents(client.TransactionType, client)
 
         if document_type not in required_documents:
             return add_cors(func.HttpResponse(
@@ -4250,9 +4287,7 @@ def admin_reference_document(req: func.HttpRequest) -> func.HttpResponse:
                     "success": False,
                     "message": "This document type is not valid for the client.",
                     "documentType": document_type,
-                    "allowedDocumentTypes": get_required_documents(
-                        client.TransactionType
-                    ),
+                    "allowedDocumentTypes": get_required_documents(client.TransactionType),
                 }),
                 status_code=400,
                 mimetype="application/json",
@@ -5299,6 +5334,7 @@ def get_clients(req: func.HttpRequest) -> func.HttpResponse:
                 "fileUrl": row.BlobUrl,
                 "submittedAt": str(row.UploadedAt) if row.UploadedAt else None,
                 "documentStatus": row.DocumentStatus,
+                "requiredDocuments": get_required_documents(row.TransactionType, row),
                 "waivedDocuments": waived_documents_by_client_id[row.ClientId],
                 "verifiedBy": row.VerifiedBy,
                 "verifiedDate": str(row.VerifiedDate) if row.VerifiedDate else None,
@@ -5546,7 +5582,8 @@ def update_client(req: func.HttpRequest) -> func.HttpResponse:
             referrer_phone=client.ReferrerPhone,
             referrer_email=client.ReferrerEmail,
             uploaded_documents=document_status["uploadedDocuments"],
-            missing_documents=document_status["missingDocuments"],
+            missing_documents=document_status["outstandingDocuments"],
+            required_documents=document_status["requiredDocuments"],
         )
 
         return add_cors(func.HttpResponse(
@@ -6643,6 +6680,7 @@ def client_login(req: func.HttpRequest) -> func.HttpResponse:
             "verifiedDocuments": client_document_status["verifiedDocuments"],
             "waivedDocuments": client_document_status["waivedDocuments"],
             "missingDocuments": client_document_status["missingDocuments"],
+            "outstandingDocuments": client_document_status["outstandingDocuments"],
             "unverifiedDocuments": client_document_status["unverifiedDocuments"],
             "documentStatus": client_document_status["documentStatus"],
             "documentProgress": client_document_status["progress"],
