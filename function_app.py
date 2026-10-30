@@ -81,7 +81,7 @@ TRANSACTION_DOCUMENTS = {
 DOCUMENT_LABELS = {
     "bas-from-ato-portal": "BAS from ATO Portal",
     "business-banking-statements": "Business Banking Statements",
-    "id": "ID",
+    "id": "Driver license",
     "passport": "Passport",
     "payslip": "Payslip",
     "management-reports-financial-statements": "Management Reports / Financial Statements",
