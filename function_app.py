@@ -2596,6 +2596,88 @@ def notify_referrer_via_ghl(referrer, client_name):
         return {"success": False, "message": str(exc)}
 
 
+def send_liquidator_referral_email(contact_id, recipient, subject, paragraphs):
+    api_base = os.getenv("GHL_API_BASE", "https://services.leadconnectorhq.com").rstrip("/")
+    response = requests.post(
+        f"{api_base}/conversations/messages",
+        headers=get_ghl_headers(),
+        json={
+            "type": "Email",
+            "contactId": contact_id,
+            "emailTo": recipient,
+            "subject": subject,
+            "message": "\n\n".join(paragraphs) + "\n\nKind regards,\nSBR Funding Team",
+            "html": "".join(f"<p>{html.escape(paragraph)}</p>" for paragraph in paragraphs)
+            + "<p>Kind regards,<br>SBR Funding Team</p>",
+            "status": "pending",
+        },
+        timeout=30,
+    )
+    response.raise_for_status()
+    return {"success": True, "statusCode": response.status_code}
+
+
+def notify_client_of_liquidator_referral(contact_id, email, client_name):
+    try:
+        return send_liquidator_referral_email(
+            contact_id,
+            email,
+            "SBR Funding received your referral",
+            [
+                f"Hi {client_name},",
+                "We have received a referral from your insolvency practitioner regarding a potential funding solution for your circumstances.",
+                "Our team will be reaching out to you shortly to discuss your requirements and commence our initial review.",
+                "In the meantime, should you have any questions, please feel free to contact our office.",
+                "We look forward to assisting you.",
+            ],
+        )
+    except Exception:
+        logging.exception("Client liquidator referral notification failed.")
+        return {"success": False, "message": "Could not send the client referral email."}
+
+
+def notify_accountant_via_ghl(accountant, client_name):
+    """Send a receipt to the accountant using the existing GHL email API."""
+    if not os.getenv("GHL_ACCESS_TOKEN", "").strip() or not os.getenv("GHL_LOCATION_ID", "").strip():
+        return {"success": False, "skipped": True, "message": "GHL email is not configured."}
+
+    api_base = os.getenv("GHL_API_BASE", "https://services.leadconnectorhq.com").rstrip("/")
+    first_name, _, last_name = accountant["name"].partition(" ")
+    try:
+        contact = requests.post(
+            f"{api_base}/contacts/upsert",
+            headers=get_ghl_headers(),
+            json={
+                "locationId": os.environ["GHL_LOCATION_ID"].strip(),
+                "firstName": first_name,
+                "lastName": last_name,
+                "email": accountant["email"],
+                "phone": accountant["phone"],
+            },
+            timeout=30,
+        )
+        contact.raise_for_status()
+        contact_id = extract_ghl_contact_id({"body": contact.json()})
+        if not contact_id:
+            return {"success": False, "message": "GHL did not return an accountant contact ID."}
+
+        return send_liquidator_referral_email(
+            contact_id,
+            accountant["email"],
+            "SBR Funding received a scenario referral",
+            [
+                f"Hi {accountant['name']},",
+                f"We wish to advise that our mutual client, {client_name}, has been referred to SBR Funding by their insolvency practitioner for a potential funding transaction.",
+                f"Our team will be reaching out to {client_name} to commence the initial review process.",
+                "Should we require any income or financial documentation to assist with our assessment, we may contact you directly.",
+                "If you have any questions, please feel free to reach out.",
+            ],
+        )
+    except Exception:
+        logging.exception("Accountant GHL notification failed.")
+        return {"success": False, "message": "Could not send accountant confirmation."}
+
+
 def notify_co_borrower_via_ghl(co_borrower, client_name):
     """Upsert a co-borrower contact and trigger their submission email."""
     try:
@@ -3043,6 +3125,42 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
             )
             unique_referrer_code = referrer_account["referralCode"]
 
+        accountant = None
+        effective_profession = (
+            referrer_account["profession"] if referrer_account else referrer_profession
+        )
+        if is_initial_submission and is_referral_intake and re.fullmatch(
+            r"liquidator\s*/\s*insolvency practitioner",
+            clean_value(effective_profession),
+            re.IGNORECASE,
+        ):
+            name = get_form_value(form, "accountantName")
+            accountant_email = get_form_value(form, "accountantEmail").lower()
+            mobile = get_form_value(form, "accountantPhone")
+            errors = []
+            if not referrer_account:
+                errors.append("Enter the liquidator referrer details.")
+            if not name or len(name.encode("utf-16-le")) > 400:
+                errors.append("Enter an accountant name of up to 200 characters.")
+            if (
+                len(accountant_email.encode("utf-16-le")) > 508
+                or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", accountant_email)
+            ):
+                errors.append("Enter a valid accountant email address.")
+            try:
+                mobile = phone_number(mobile)
+            except ValueError:
+                errors.append("Enter a valid accountant mobile number.")
+            if errors:
+                conn.rollback()
+                close_sql_resources(cursor, conn)
+                return add_cors(func.HttpResponse(
+                    json.dumps({"success": False, "message": " ".join(errors)}),
+                    status_code=400,
+                    mimetype="application/json",
+                ))
+            accountant = {"name": name, "email": accountant_email, "phone": mobile}
+
         if existing_unique_id:
             cursor.execute("""
                 SELECT TOP 1
@@ -3277,6 +3395,13 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
                 SET ReferrerAccountId = ?, UniqueReferrerCode = ?
                 WHERE Id = ?
             """, referrer_account["id"], unique_referrer_code, client_id)
+
+        if accountant:
+            cursor.execute("""
+                UPDATE dbo.Clients
+                SET AccountantName = ?, AccountantEmail = ?, AccountantPhone = ?
+                WHERE Id = ?
+            """, accountant["name"], accountant["email"], accountant["phone"], client_id)
 
         if co_borrowers_were_supplied:
             replace_client_co_borrowers(cursor, client_id, co_borrowers)
@@ -3548,6 +3673,33 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
             )
 
 
+        accountant_notification = None
+        liquidator_client_notification = None
+        if accountant:
+            client_name = " ".join(filter(None, [first_name, middle_name, last_name]))
+            if ghl_contact_id and ghl_sync.get("success"):
+                liquidator_client_notification = notify_client_of_liquidator_referral(
+                    ghl_contact_id, email, client_name,
+                )
+            else:
+                liquidator_client_notification = {
+                    "success": False,
+                    "skipped": True,
+                    "message": "The client GHL contact could not be synced.",
+                }
+            existing_recipient_emails = {
+                email.lower(),
+                clean_value(referrer_account["email"] if referrer_account else referrer_email).lower(),
+            }
+            if accountant["email"] in existing_recipient_emails:
+                accountant_notification = {
+                    "success": False,
+                    "skipped": True,
+                    "message": "The accountant email is already a client or referrer recipient.",
+                }
+            else:
+                accountant_notification = notify_accountant_via_ghl(accountant, client_name)
+
         return add_cors(func.HttpResponse(
             json.dumps({
                 "success": True,
@@ -3570,6 +3722,8 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
                     else None
                 ),
                 "referrerNotification": referrer_notification,
+                "accountantNotification": accountant_notification,
+                "liquidatorClientNotification": liquidator_client_notification,
                 "coBorrowerNotifications": co_borrower_notifications,
                 "intake": {
                     "classificationType": classification_type,
