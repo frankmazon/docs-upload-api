@@ -490,6 +490,23 @@ def clean_value(value):
     return str(value).strip()
 
 
+def normalize_phone_for_storage(value, *, allow_blank=True):
+    """Normalize phone numbers once so SQL, GHL and SMS use the same value.
+
+    phone_number() is provided by sms_integration and is imported when the
+    module finishes loading. Azure invokes routes only after module loading,
+    so it is safe to resolve it here at request time.
+    """
+    raw = clean_value(value)
+
+    if not raw:
+        if allow_blank:
+            return ""
+        raise ValueError("Phone number is required.")
+
+    return phone_number(raw)
+
+
 def document_intelligence_is_configured() -> bool:
     return bool(DOCUMENT_INTELLIGENCE_ENDPOINT and DOCUMENT_INTELLIGENCE_KEY)
 
@@ -1034,6 +1051,16 @@ def normalize_co_borrowers(value) -> list[dict]:
 
         if not any([first_name, last_name, phone, email]):
             continue
+
+        if phone:
+            try:
+                phone = normalize_phone_for_storage(phone)
+            except ValueError:
+                logging.warning(
+                    "Invalid co-borrower phone number; preserving blank value. raw=%s",
+                    phone,
+                )
+                phone = ""
 
         normalized.append({
             "firstName": first_name,
@@ -2247,7 +2274,7 @@ def sync_client_to_ghl(
             "firstName": clean_value(first_name),
             "lastName": clean_value(last_name),
             "email": clean_value(email),
-            "phone": phone_number(phone) if clean_value(phone) else "",
+            "phone": normalize_phone_for_storage(phone) if clean_value(phone) else "",
             "source": source_label or "Website Intake",
             "tags": tags,
         }
@@ -2437,6 +2464,7 @@ def upsert_referrer_account(
     """Resolve an existing referral code or create the first RF account."""
     referral_code = clean_value(referral_code).upper()
     email = clean_value(email).lower()
+    phone = normalize_phone_for_storage(phone) if clean_value(phone) else ""
 
     if referral_code:
         cursor.execute("""
@@ -2450,6 +2478,19 @@ def upsert_referrer_account(
         if not existing:
             raise ValueError("The Unique Referrer Code was not found.")
 
+        existing_phone = clean_value(existing.Phone)
+        normalized_existing_phone = (
+            normalize_phone_for_storage(existing_phone)
+            if existing_phone
+            else phone
+        )
+        if normalized_existing_phone and normalized_existing_phone != existing_phone:
+            cursor.execute(
+                "UPDATE dbo.Referrers SET Phone = ?, UpdatedAt = SYSUTCDATETIME() WHERE Id = ?",
+                normalized_existing_phone,
+                existing.Id,
+            )
+
         return {
             "id": existing.Id,
             "referrerId": existing.ReferrerId,
@@ -2458,7 +2499,7 @@ def upsert_referrer_account(
             "firstName": existing.FirstName,
             "middleName": existing.MiddleName,
             "lastName": existing.LastName,
-            "phone": existing.Phone,
+            "phone": normalized_existing_phone,
             "profession": existing.Profession,
             "ghlContactId": existing.GHLContactId,
             "created": False,
@@ -2556,7 +2597,7 @@ def notify_referrer_via_ghl(referrer, client_name):
         }
         if clean_value(referrer.get("phone")):
             try:
-                payload["phone"] = phone_number(referrer.get("phone"))
+                payload["phone"] = normalize_phone_for_storage(referrer.get("phone"))
             except ValueError:
                 logging.warning("Referrer phone invalid; email synchronization will continue.")
         if custom_fields:
@@ -2708,7 +2749,7 @@ def notify_co_borrower_via_ghl(co_borrower, client_name):
             "firstName": clean_value(co_borrower.get("firstName")),
             "lastName": clean_value(co_borrower.get("lastName")),
             "email": email,
-            "phone": clean_value(co_borrower.get("phone")),
+            "phone": normalize_phone_for_storage(co_borrower.get("phone")) if clean_value(co_borrower.get("phone")) else "",
             "source": "SBR Co-Borrower Submission",
             "tags": ["SBR Co-Borrower", GHL_COBORROWER_SUBMISSION_TAG],
         }
@@ -2838,7 +2879,26 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
         middle_name = clean_value(form.get("middleName"))
         last_name = clean_value(form.get("lastName"))
         email = clean_value(form.get("email"))
-        phone = clean_value(form.get("phone"))
+        raw_phone = clean_value(form.get("phone"))
+
+        try:
+            phone = normalize_phone_for_storage(raw_phone, allow_blank=False)
+        except ValueError:
+            return add_cors(func.HttpResponse(
+                json.dumps({
+                    "success": False,
+                    "message": "Enter a valid Australian phone number.",
+                    "field": "phone",
+                }),
+                status_code=400,
+                mimetype="application/json",
+            ))
+
+        logging.info(
+            "Client phone normalized for submission | raw=%s normalized=%s",
+            raw_phone,
+            phone,
+        )
 
         lead_type = clean_value(form.get("leadType") or form.get("source") or "Broker")
         source = clean_value(form.get("source") or lead_type or "Broker")
@@ -3087,8 +3147,21 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
         referrer_first_name = get_form_value(form, "referrerFirstName", "ReferrerFirstName", "referrer_first_name")
         referrer_middle_name = get_form_value(form, "referrerMiddleName", "ReferrerMiddleName", "referrer_middle_name")
         referrer_last_name = get_form_value(form, "referrerLastName", "ReferrerLastName", "referrer_last_name")
-        referrer_phone = get_form_value(form, "referrerPhone", "ReferrerPhone", "referrer_phone")
+        raw_referrer_phone = get_form_value(form, "referrerPhone", "ReferrerPhone", "referrer_phone")
         referrer_email = get_form_value(form, "referrerEmail", "ReferrerEmail", "referrer_email")
+
+        try:
+            referrer_phone = normalize_phone_for_storage(raw_referrer_phone)
+        except ValueError:
+            return add_cors(func.HttpResponse(
+                json.dumps({
+                    "success": False,
+                    "message": "Enter a valid referrer phone number.",
+                    "field": "referrerPhone",
+                }),
+                status_code=400,
+                mimetype="application/json",
+            ))
 
         if source.lower() == "direct-client":
             referrer_first_name = ""
@@ -3148,7 +3221,7 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
             ):
                 errors.append("Enter a valid accountant email address.")
             try:
-                mobile = phone_number(mobile)
+                mobile = normalize_phone_for_storage(mobile, allow_blank=False)
             except ValueError:
                 errors.append("Enter a valid accountant mobile number.")
             if errors:
