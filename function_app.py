@@ -5430,8 +5430,16 @@ def get_clients(req: func.HttpRequest) -> func.HttpResponse:
         conn = get_sql_connection(query_timeout=30)
         cursor = conn.cursor()
 
-        query = """
+        session = read_chat_session(req)
+        include_accountant = bool(session and session["role"] == "Admin")
+        accountant_columns = (
+            "c.AccountantName, c.AccountantEmail, c.AccountantPhone,"
+            if include_accountant else ""
+        )
+
+        query = f"""
             SELECT
+                {accountant_columns}
                 c.Id AS ClientId,
                 c.UniqueId,
                 c.FirstName,
@@ -5672,9 +5680,14 @@ def get_clients(req: func.HttpRequest) -> func.HttpResponse:
                     else None
                 ),
             })
+            if include_accountant:
+                clients[-1].update({
+                    "accountantName": row.AccountantName,
+                    "accountantEmail": row.AccountantEmail,
+                    "accountantPhone": row.AccountantPhone,
+                })
 
-
-        return add_cors(func.HttpResponse(
+        response = add_cors(func.HttpResponse(
             json.dumps({
                 "success": True,
                 "clients": clients
@@ -5682,6 +5695,8 @@ def get_clients(req: func.HttpRequest) -> func.HttpResponse:
             status_code=200,
             mimetype="application/json"
         ))
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     except Exception as e:
         logging.exception("Fetch clients failed.")
