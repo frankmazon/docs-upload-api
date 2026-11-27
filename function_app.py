@@ -2678,13 +2678,14 @@ def notify_client_of_liquidator_referral(contact_id, email, client_name):
 
 
 def notify_accountant_via_ghl(accountant, client_name):
-    """Send a receipt to the accountant using the existing GHL email API."""
+    """Upsert the accountant, send their email, and send CompleteSMS when allowed."""
     if not os.getenv("GHL_ACCESS_TOKEN", "").strip() or not os.getenv("GHL_LOCATION_ID", "").strip():
         return {"success": False, "skipped": True, "message": "GHL email is not configured."}
 
     api_base = os.getenv("GHL_API_BASE", "https://services.leadconnectorhq.com").rstrip("/")
     first_name, _, last_name = accountant["name"].partition(" ")
     try:
+        normalized_phone = normalize_phone_for_storage(accountant.get("phone"), allow_blank=False)
         contact = requests.post(
             f"{api_base}/contacts/upsert",
             headers=get_ghl_headers(),
@@ -2693,7 +2694,9 @@ def notify_accountant_via_ghl(accountant, client_name):
                 "firstName": first_name,
                 "lastName": last_name,
                 "email": accountant["email"],
-                "phone": accountant["phone"],
+                "phone": normalized_phone,
+                "source": "SBR Accountant Referral",
+                "tags": ["SBR Accountant"],
             },
             timeout=30,
         )
@@ -2702,18 +2705,80 @@ def notify_accountant_via_ghl(accountant, client_name):
         if not contact_id:
             return {"success": False, "message": "GHL did not return an accountant contact ID."}
 
-        return send_liquidator_referral_email(
+        email_result = send_liquidator_referral_email(
             contact_id,
             accountant["email"],
             "SBR Funding received a scenario referral",
             [
                 f"Hi {accountant['name']},",
-                f"We wish to advise that our mutual client, {client_name}, has been referred to SBR Funding by their insolvency practitioner for a potential funding transaction.",
+                f"We wish to advise that our mutual client, {client_name}, has been referred to SBR Funding for a potential funding transaction.",
                 f"Our team will be reaching out to {client_name} to commence the initial review process.",
                 "Should we require any income or financial documentation to assist with our assessment, we may contact you directly.",
                 "If you have any questions, please feel free to reach out.",
             ],
         )
+
+        sms_result = {
+            "success": False,
+            "skipped": True,
+            "reason": "sms_sending_disabled",
+        }
+        if os.getenv("SMS_SENDING_ENABLED", "").strip().lower() == "true":
+            try:
+                ghl_contact_response = requests.get(
+                    f"{api_base}/contacts/{contact_id}",
+                    headers=get_ghl_headers(),
+                    timeout=(5, 15),
+                )
+                ghl_contact_response.raise_for_status()
+                ghl_contact = (ghl_contact_response.json() or {}).get("contact", {})
+
+                if blocked_contact(ghl_contact):
+                    sms_result = {
+                        "success": False,
+                        "skipped": True,
+                        "reason": "contact_opted_out_or_unverified",
+                    }
+                elif not clean_value(ghl_contact.get("phone")):
+                    sms_result = {
+                        "success": False,
+                        "skipped": True,
+                        "reason": "missing_ghl_phone",
+                    }
+                elif normalize_phone_for_storage(ghl_contact.get("phone"), allow_blank=False) != normalized_phone:
+                    sms_result = {
+                        "success": False,
+                        "skipped": True,
+                        "reason": "phone_mismatch",
+                    }
+                else:
+                    sms_text = (
+                        f"Hi {accountant['name']}, SBR Funding has received the scenario "
+                        f"for {client_name}. Our team may contact you if financial documents "
+                        "are required. - SBR Funding"
+                    )
+                    sms_state, provider_id = send_sms(normalized_phone, sms_text)
+                    sms_result = {
+                        "success": sms_state == "queued",
+                        "skipped": False,
+                        "state": sms_state,
+                        "providerId": provider_id,
+                    }
+            except Exception:
+                logging.exception("Accountant CompleteSMS notification failed.")
+                sms_result = {
+                    "success": False,
+                    "skipped": False,
+                    "state": "error",
+                    "reason": "sms_send_failed",
+                }
+
+        return {
+            "success": bool(email_result.get("success")),
+            "contactId": contact_id,
+            "email": email_result,
+            "sms": sms_result,
+        }
     except Exception:
         logging.exception("Accountant GHL notification failed.")
         return {"success": False, "message": "Could not send accountant confirmation."}
@@ -3202,28 +3267,52 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
         effective_profession = (
             referrer_account["profession"] if referrer_account else referrer_profession
         )
-        if is_initial_submission and is_referral_intake and re.fullmatch(
+        accountant_name = get_form_value(form, "accountantName", "AccountantName", "accountant_name")
+        accountant_email = get_form_value(form, "accountantEmail", "AccountantEmail", "accountant_email").lower()
+        accountant_phone = get_form_value(form, "accountantPhone", "AccountantPhone", "accountant_phone")
+        accountant_dial_code = get_form_value(
+            form,
+            "accountantPhoneDialCode",
+            "accountantDialCode",
+            "accountantPhoneCountryCode",
+            "AccountantPhoneCountryCode",
+        )
+        has_accountant_details = any([accountant_name, accountant_email, accountant_phone])
+        profession_requires_accountant = bool(re.fullmatch(
             r"liquidator\s*/\s*insolvency practitioner",
             clean_value(effective_profession),
             re.IGNORECASE,
-        ):
-            name = get_form_value(form, "accountantName")
-            accountant_email = get_form_value(form, "accountantEmail").lower()
-            mobile = get_form_value(form, "accountantPhone")
+        ))
+
+        if is_initial_submission and is_referral_intake and (has_accountant_details or profession_requires_accountant):
             errors = []
             if not referrer_account:
-                errors.append("Enter the liquidator referrer details.")
-            if not name or len(name.encode("utf-16-le")) > 400:
+                errors.append("Enter the referrer details.")
+            if not accountant_name or len(accountant_name.encode("utf-16-le")) > 400:
                 errors.append("Enter an accountant name of up to 200 characters.")
             if (
                 len(accountant_email.encode("utf-16-le")) > 508
                 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", accountant_email)
             ):
                 errors.append("Enter a valid accountant email address.")
+
+            mobile_input = accountant_phone
+            if accountant_dial_code and mobile_input and not mobile_input.startswith("+"):
+                dial_digits = re.sub(r"[^+\d]", "", accountant_dial_code)
+                if dial_digits:
+                    # Country selectors send the dial code separately. Remove the
+                    # local trunk zero before joining, e.g. +61 + 04... -> +614...
+                    local_digits = re.sub(r"\D", "", mobile_input)
+                    if local_digits.startswith("0"):
+                        local_digits = local_digits[1:]
+                    mobile_input = f"{dial_digits}{local_digits}"
+
             try:
-                mobile = normalize_phone_for_storage(mobile, allow_blank=False)
+                mobile = normalize_phone_for_storage(mobile_input, allow_blank=False)
             except ValueError:
                 errors.append("Enter a valid accountant mobile number.")
+                mobile = ""
+
             if errors:
                 conn.rollback()
                 close_sql_resources(cursor, conn)
@@ -3232,7 +3321,12 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
                     status_code=400,
                     mimetype="application/json",
                 ))
-            accountant = {"name": name, "email": accountant_email, "phone": mobile}
+
+            accountant = {
+                "name": accountant_name,
+                "email": accountant_email,
+                "phone": mobile,
+            }
 
         if existing_unique_id:
             cursor.execute("""
@@ -7334,5 +7428,12 @@ def admin_privacy_document(req: func.HttpRequest) -> func.HttpResponse:
 
 
 # Server-to-server SMS integration; sending remains disabled by default.
-from sms_integration import register_sms, schedule_submission_sms, schedule_document_sms, phone_number
+from sms_integration import (
+    register_sms,
+    schedule_submission_sms,
+    schedule_document_sms,
+    phone_number,
+    send_sms,
+    blocked_contact,
+)
 register_sms(app, get_sql_connection, get_client_document_status, get_ghl_headers)
