@@ -3284,6 +3284,18 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
             re.IGNORECASE,
         ))
 
+        program_type = ""
+        if is_initial_submission and is_referral_intake and profession_requires_accountant:
+            program_type = get_form_value(form, "programType")
+            if program_type and program_type not in ("SBR Funding", "Liquidation Funding", "Liquidation Fee"):
+                conn.rollback()
+                close_sql_resources(cursor, conn)
+                return add_cors(func.HttpResponse(
+                    json.dumps({"success": False, "message": "Select a valid Type of Program."}),
+                    status_code=400,
+                    mimetype="application/json",
+                ))
+
         if is_initial_submission and is_referral_intake and (has_accountant_details or profession_requires_accountant):
             errors = []
             if not referrer_account:
@@ -3569,6 +3581,9 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
                 SET AccountantName = ?, AccountantEmail = ?, AccountantPhone = ?
                 WHERE Id = ?
             """, accountant["name"], accountant["email"], accountant["phone"], client_id)
+
+        if program_type:
+            cursor.execute("UPDATE dbo.Clients SET ProgramType = ? WHERE Id = ?", program_type, client_id)
 
         if co_borrowers_were_supplied:
             replace_client_co_borrowers(cursor, client_id, co_borrowers)
@@ -5433,7 +5448,7 @@ def get_clients(req: func.HttpRequest) -> func.HttpResponse:
         session = read_chat_session(req)
         include_accountant = bool(session and session["role"] == "Admin")
         accountant_columns = (
-            "c.AccountantName, c.AccountantEmail, c.AccountantPhone,"
+            "c.AccountantName, c.AccountantEmail, c.AccountantPhone, c.ProgramType,"
             if include_accountant else ""
         )
 
@@ -5685,6 +5700,7 @@ def get_clients(req: func.HttpRequest) -> func.HttpResponse:
                     "accountantName": row.AccountantName,
                     "accountantEmail": row.AccountantEmail,
                     "accountantPhone": row.AccountantPhone,
+                    "programType": row.ProgramType,
                 })
 
         response = add_cors(func.HttpResponse(
