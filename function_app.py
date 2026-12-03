@@ -5738,7 +5738,7 @@ def get_clients(req: func.HttpRequest) -> func.HttpResponse:
 
 
 @app.route(
-    route="clients/{client_id:int}/accountant",
+    route="client-accountant-admin",
     auth_level=func.AuthLevel.ANONYMOUS,
     methods=["PATCH", "POST", "OPTIONS"],
 )
@@ -5751,7 +5751,7 @@ def admin_client_accountant(req: func.HttpRequest) -> func.HttpResponse:
         return chat_response({"message": "Please sign in as an administrator."}, 401)
 
     try:
-        client_id = int(req.route_params["client_id"])
+        client_id = int(req.params["clientId"])
         body = req.get_json()
         if not isinstance(body, dict):
             raise ValueError()
