@@ -2677,15 +2677,18 @@ def notify_client_of_liquidator_referral(contact_id, email, client_name):
         return {"success": False, "message": "Could not send the client referral email."}
 
 
-def notify_accountant_via_ghl(accountant, client_name):
-    """Upsert the accountant, send their email, and send CompleteSMS when allowed."""
+def notify_accountant_via_ghl(accountant, client_name, *, include_sms=True):
+    """Send the accountant referral email, with SMS for automatic notifications."""
     if not os.getenv("GHL_ACCESS_TOKEN", "").strip() or not os.getenv("GHL_LOCATION_ID", "").strip():
         return {"success": False, "skipped": True, "message": "GHL email is not configured."}
 
     api_base = os.getenv("GHL_API_BASE", "https://services.leadconnectorhq.com").rstrip("/")
     first_name, _, last_name = accountant["name"].partition(" ")
     try:
-        normalized_phone = normalize_phone_for_storage(accountant.get("phone"), allow_blank=False)
+        contact_details = {}
+        if include_sms:
+            normalized_phone = normalize_phone_for_storage(accountant.get("phone"), allow_blank=False)
+            contact_details = {"phone": normalized_phone, "tags": ["SBR Accountant"]}
         contact = requests.post(
             f"{api_base}/contacts/upsert",
             headers=get_ghl_headers(),
@@ -2694,9 +2697,8 @@ def notify_accountant_via_ghl(accountant, client_name):
                 "firstName": first_name,
                 "lastName": last_name,
                 "email": accountant["email"],
-                "phone": normalized_phone,
                 "source": "SBR Accountant Referral",
-                "tags": ["SBR Accountant"],
+                **contact_details,
             },
             timeout=30,
         )
@@ -2723,7 +2725,7 @@ def notify_accountant_via_ghl(accountant, client_name):
             "skipped": True,
             "reason": "sms_sending_disabled",
         }
-        if os.getenv("SMS_SENDING_ENABLED", "").strip().lower() == "true":
+        if include_sms and os.getenv("SMS_SENDING_ENABLED", "").strip().lower() == "true":
             try:
                 ghl_contact_response = requests.get(
                     f"{api_base}/contacts/{contact_id}",
@@ -3302,7 +3304,7 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
                 errors.append("Enter the referrer details.")
             if not accountant_name or len(accountant_name.encode("utf-16-le")) > 400:
                 errors.append("Enter an accountant name of up to 200 characters.")
-            if (
+            if accountant_email and (
                 len(accountant_email.encode("utf-16-le")) > 508
                 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", accountant_email)
             ):
@@ -3580,7 +3582,7 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
                 UPDATE dbo.Clients
                 SET AccountantName = ?, AccountantEmail = ?, AccountantPhone = ?
                 WHERE Id = ?
-            """, accountant["name"], accountant["email"], accountant["phone"], client_id)
+            """, accountant["name"], accountant["email"] or None, accountant["phone"], client_id)
 
         if program_type:
             cursor.execute("UPDATE dbo.Clients SET ProgramType = ? WHERE Id = ?", program_type, client_id)
@@ -3873,7 +3875,13 @@ def uploadclient(req: func.HttpRequest) -> func.HttpResponse:
                 email.lower(),
                 clean_value(referrer_account["email"] if referrer_account else referrer_email).lower(),
             }
-            if accountant["email"] in existing_recipient_emails:
+            if not accountant["email"]:
+                accountant_notification = {
+                    "success": False,
+                    "skipped": True,
+                    "message": "No accountant email address was supplied.",
+                }
+            elif accountant["email"] in existing_recipient_emails:
                 accountant_notification = {
                     "success": False,
                     "skipped": True,
@@ -5730,6 +5738,94 @@ def get_clients(req: func.HttpRequest) -> func.HttpResponse:
 
 
 @app.route(
+    route="clients/{client_id:int}/accountant",
+    auth_level=func.AuthLevel.ANONYMOUS,
+    methods=["PATCH", "POST", "OPTIONS"],
+)
+def admin_client_accountant(req: func.HttpRequest) -> func.HttpResponse:
+    if req.method == "OPTIONS":
+        return add_cors(func.HttpResponse("", status_code=204))
+
+    session = read_chat_session(req)
+    if not session or session["role"] != "Admin":
+        return chat_response({"message": "Please sign in as an administrator."}, 401)
+
+    try:
+        client_id = int(req.route_params["client_id"])
+        body = req.get_json()
+        if not isinstance(body, dict):
+            raise ValueError()
+    except (ValueError, KeyError, TypeError):
+        return chat_response({"message": "Invalid accountant request."}, 400)
+
+    conn = cursor = None
+    try:
+        conn = get_sql_connection(query_timeout=15)
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT c.FirstName, c.MiddleName, c.LastName, c.Email, c.ReferrerEmail,
+                r.Email AS LinkedReferrerEmail, c.Source, c.LeadType, c.ReferrerProfession,
+                c.AccountantName, c.AccountantEmail
+            FROM dbo.Clients c
+            LEFT JOIN dbo.Referrers r ON r.Id = c.ReferrerAccountId
+            WHERE c.Id = ?
+        """, client_id)
+        client = cursor.fetchone()
+        if (
+            not client or format_lead_type(client.Source or client.LeadType) != "Referral"
+            or not re.fullmatch(r"liquidator\s*/\s*insolvency practitioner",
+                                clean_value(client.ReferrerProfession), re.IGNORECASE)
+        ):
+            return chat_response({"message": "Liquidator referral not found."}, 404)
+
+        if req.method == "PATCH":
+            fields = ("accountantName", "accountantEmail", "accountantPhone")
+            if any(not isinstance(body.get(field), str) for field in fields):
+                return chat_response({"message": "Enter valid accountant details."}, 400)
+            name, email, phone = (body[field].strip() for field in fields)
+            email = email.lower()
+            if not name or len(name.encode("utf-16-le")) > 400:
+                return chat_response({"message": "Enter an accountant name of up to 200 characters."}, 400)
+            if email and (len(email.encode("utf-16-le")) > 508 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email)):
+                return chat_response({"message": "Enter a valid accountant email address."}, 400)
+            try:
+                phone = normalize_phone_for_storage(phone, allow_blank=False)
+            except ValueError:
+                return chat_response({"message": "Enter a valid accountant mobile number with country code."}, 400)
+            cursor.execute("""
+                UPDATE dbo.Clients
+                SET AccountantName = ?, AccountantEmail = ?, AccountantPhone = ?
+                WHERE Id = ?
+            """, name, email or None, phone, client_id)
+            conn.commit()
+            return chat_response(dict(zip(fields, (name, email, phone))))
+
+        recipient = clean_value(client.AccountantEmail).lower()
+        accountant_name = clean_value(client.AccountantName)
+        if not accountant_name or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", recipient):
+            return chat_response({"message": "Save the accountant name and a valid email before sending."}, 400)
+        if body.get("recipient") != recipient:
+            return chat_response({"message": "The saved address has changed. Refresh the client record before sending."}, 409)
+        if recipient in {
+            clean_value(client.Email).lower(),
+            clean_value(client.ReferrerEmail).lower(),
+            clean_value(client.LinkedReferrerEmail).lower(),
+        }:
+            return chat_response({"message": "The accountant email matches the client or referrer email."}, 400)
+        client_name = " ".join(filter(None, (client.FirstName, client.MiddleName, client.LastName)))
+    except Exception:
+        logging.exception("Admin accountant request failed.")
+        return chat_response({"message": "Unable to process the accountant request."}, 503)
+    finally:
+        close_sql_resources(cursor, conn)
+
+    result = notify_accountant_via_ghl({"name": accountant_name, "email": recipient}, client_name, include_sms=False)
+    if not result.get("success"):
+        return chat_response({"message": result.get("message", "Unable to queue the accountant email.")}, 502)
+    return chat_response({"message": f"Email queued for {recipient}."})
+
+
+@app.route(
     route="clients/{client_id}",
     auth_level=func.AuthLevel.ANONYMOUS,
     methods=["PATCH", "OPTIONS"],
@@ -6593,6 +6689,74 @@ def get_referrers(req: func.HttpRequest) -> func.HttpResponse:
                 pass
 
 
+def load_referred_clients(cursor, referrer_id):
+    cursor.execute("""
+        SELECT
+            c.Id AS ClientId,
+            c.UniqueId,
+            c.FirstName,
+            c.MiddleName,
+            c.LastName,
+            c.Status AS ClientStatus,
+            d.Id AS DocumentId,
+            d.DocumentType,
+            d.FileName,
+            d.UploadedAt,
+            COALESCE(d.Status, 'Pending') AS DocumentStatus
+        FROM dbo.Clients c
+        LEFT JOIN dbo.Documents d ON d.ClientId = c.Id
+        WHERE c.ReferrerAccountId = ?
+        ORDER BY c.Id DESC, d.UploadedAt DESC, d.Id DESC
+    """, referrer_id)
+    referral_rows = cursor.fetchall()
+    referred_clients_by_id = {}
+    for row in referral_rows:
+        client = referred_clients_by_id.setdefault(row.ClientId, {
+            "clientId": row.ClientId,
+            "uniqueId": row.UniqueId,
+            "name": " ".join(filter(None, [
+                row.FirstName,
+                row.MiddleName,
+                row.LastName,
+            ])),
+            "status": row.ClientStatus or "Pending Team Call",
+            "documents": [],
+            "waivedDocuments": [],
+        })
+        if row.DocumentId:
+            client["documents"].append({
+                "id": row.DocumentId,
+                "documentType": row.DocumentType,
+                "documentLabel": format_document_type(row.DocumentType),
+                "fileName": row.FileName,
+                "uploadedAt": str(row.UploadedAt) if row.UploadedAt else None,
+                "status": row.DocumentStatus,
+            })
+
+    cursor.execute("""
+        SELECT
+            w.ClientId,
+            w.DocumentType,
+            w.WaivedAt
+        FROM dbo.DocumentWaivers w
+        INNER JOIN dbo.Clients c ON c.Id = w.ClientId
+        WHERE c.ReferrerAccountId = ?
+        ORDER BY w.ClientId DESC, w.WaivedAt DESC, w.Id DESC
+    """, referrer_id)
+    for row in cursor.fetchall():
+        client = referred_clients_by_id.get(row.ClientId)
+        if not client:
+            continue
+        client["waivedDocuments"].append({
+            "documentType": row.DocumentType,
+            "documentLabel": format_document_type(row.DocumentType),
+            "waivedAt": str(row.WaivedAt) if row.WaivedAt else None,
+            "status": "Waived",
+        })
+
+    return list(referred_clients_by_id.values())
+
+
 @app.route(
     route="referrer-login",
     auth_level=func.AuthLevel.ANONYMOUS,
@@ -6646,70 +6810,6 @@ def referrer_login(req: func.HttpRequest) -> func.HttpResponse:
                 "message": "Invalid email or password.",
             }), status_code=401, mimetype="application/json"))
 
-        cursor.execute("""
-            SELECT
-                c.Id AS ClientId,
-                c.UniqueId,
-                c.FirstName,
-                c.MiddleName,
-                c.LastName,
-                c.Status AS ClientStatus,
-                d.Id AS DocumentId,
-                d.DocumentType,
-                d.FileName,
-                d.UploadedAt,
-                COALESCE(d.Status, 'Pending') AS DocumentStatus
-            FROM dbo.Clients c
-            LEFT JOIN dbo.Documents d ON d.ClientId = c.Id
-            WHERE c.ReferrerAccountId = ?
-            ORDER BY c.Id DESC, d.UploadedAt DESC, d.Id DESC
-        """, referrer.Id)
-        referral_rows = cursor.fetchall()
-        referred_clients_by_id = {}
-        for row in referral_rows:
-            client = referred_clients_by_id.setdefault(row.ClientId, {
-                "clientId": row.ClientId,
-                "uniqueId": row.UniqueId,
-                "name": " ".join(filter(None, [
-                    row.FirstName,
-                    row.MiddleName,
-                    row.LastName,
-                ])),
-                "status": row.ClientStatus or "Pending Team Call",
-                "documents": [],
-                "waivedDocuments": [],
-            })
-            if row.DocumentId:
-                client["documents"].append({
-                    "id": row.DocumentId,
-                    "documentType": row.DocumentType,
-                    "documentLabel": format_document_type(row.DocumentType),
-                    "fileName": row.FileName,
-                    "uploadedAt": str(row.UploadedAt) if row.UploadedAt else None,
-                    "status": row.DocumentStatus,
-                })
-
-        cursor.execute("""
-            SELECT
-                w.ClientId,
-                w.DocumentType,
-                w.WaivedAt
-            FROM dbo.DocumentWaivers w
-            INNER JOIN dbo.Clients c ON c.Id = w.ClientId
-            WHERE c.ReferrerAccountId = ?
-            ORDER BY w.ClientId DESC, w.WaivedAt DESC, w.Id DESC
-        """, referrer.Id)
-        for row in cursor.fetchall():
-            client = referred_clients_by_id.get(row.ClientId)
-            if not client:
-                continue
-            client["waivedDocuments"].append({
-                "documentType": row.DocumentType,
-                "documentLabel": format_document_type(row.DocumentType),
-                "waivedAt": str(row.WaivedAt) if row.WaivedAt else None,
-                "status": "Waived",
-            })
-
         payload = {
             "id": referrer.Id,
             "role": "referrer",
@@ -6723,12 +6823,13 @@ def referrer_login(req: func.HttpRequest) -> func.HttpResponse:
             "phone": referrer.Phone,
             "profession": referrer.Profession,
             "mustChangePassword": bool(referrer.MustChangePassword),
-            "referredClients": list(referred_clients_by_id.values()),
+            "referredClients": load_referred_clients(cursor, referrer.Id),
         }
         cursor.close()
         conn.close()
         return add_cors(func.HttpResponse(json.dumps({
             "success": True,
+            "chatToken": issue_chat_token("Referrer", referrer.Id, ""),
             "referrer": payload,
             "mustChangePassword": payload["mustChangePassword"],
         }), status_code=200, mimetype="application/json"))
@@ -6737,6 +6838,41 @@ def referrer_login(req: func.HttpRequest) -> func.HttpResponse:
         return add_cors(func.HttpResponse(json.dumps({
             "success": False, "message": str(exc)
         }), status_code=500, mimetype="application/json"))
+
+
+@app.route(
+    route="referrer-clients",
+    auth_level=func.AuthLevel.ANONYMOUS,
+    methods=["GET", "OPTIONS"],
+)
+def referrer_clients(req: func.HttpRequest) -> func.HttpResponse:
+    if req.method == "OPTIONS":
+        return add_cors(func.HttpResponse("", status_code=204))
+
+    session = read_chat_session(req, allowed_roles=("Referrer",))
+    if not session:
+        return chat_response({"message": "Please sign in again to load your referrals."}, 401)
+
+    conn = cursor = None
+    try:
+        conn = get_sql_connection(query_timeout=15)
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT Id FROM dbo.Referrers
+            WHERE Id = ? AND IsActive = 1 AND COALESCE(MustChangePassword, 1) = 0
+                AND LOWER(TRIM(COALESCE(Profession, ''))) <> 'broker'
+        """, session["id"])
+        if not cursor.fetchone():
+            return chat_response({"message": "Your referrer account cannot access referrals."}, 403)
+
+        response = chat_response({"referredClients": load_referred_clients(cursor, session["id"])})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except Exception:
+        logging.exception("Loading referred clients failed.")
+        return chat_response({"message": "Unable to load referred clients. Please try again."}, 503)
+    finally:
+        close_sql_resources(cursor, conn)
 
 
 @app.route(
@@ -7114,7 +7250,7 @@ def issue_chat_token(role, user_id, name):
     return encoded + "." + signature
 
 
-def read_chat_session(req):
+def read_chat_session(req, allowed_roles=("Admin", "Client")):
     try:
         scheme, token = req.headers.get("Authorization", "").split(" ", 1)
         encoded, signature = token.split(".", 1)
@@ -7122,7 +7258,7 @@ def read_chat_session(req):
         if scheme != "Bearer" or not hmac.compare_digest(signature, expected):
             return None
         session = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-        if session["exp"] <= time.time() or session["role"] not in ("Admin", "Client"):
+        if session["exp"] <= time.time() or session["role"] not in allowed_roles:
             return None
         if not isinstance(session["id"], int) or session["id"] <= 0:
             return None
